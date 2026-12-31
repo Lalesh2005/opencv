@@ -434,6 +434,141 @@ TEST(Imgproc_ConvexHull, overflow)
     ASSERT_EQ(hull, hullf);
 }
 
+// Float points on a grid of evenly spaced values are sorted the same way as int points.
+// They are an exact scaled copy of the int grid, so both hulls must be the same.
+TEST(Imgproc_ConvexHull, float_dense_grid)
+{
+    RNG& rng = TS::ptr()->get_rng();
+
+    // space between the float values, in FLT_EPSILON units; selects the sort
+    const std::vector<int> steps = {
+        1,          // counting sort
+        3,          // radix sort, 1 pass per coordinate
+        100,        // radix sort, 2 passes
+        20000,      // radix sort, 3 passes
+        1 << 20     // radix sort, 4 passes
+    };
+
+    for (int iter = 0; iter < 100; ++iter)
+    {
+        const int step = steps[iter % steps.size()];
+        const float scale = step * FLT_EPSILON; // sparsity (sortable range / total) is about step / 2
+        SCOPED_TRACE(cv::format("iteration %d, step %d", iter, step));
+
+        const int total = rng.uniform(128, 170); // below 128 float points go to std::sort; above 170 step 3 needs 2 radix passes
+        const int range = std::max(total / 2, 3);
+        const int sign = iter % 2 == 0 ? 1 : -1;
+
+        std::vector<Point> points;
+        std::vector<Point2f> pointsf;
+        Mat_<uchar> used(range, range, (uchar)0);
+        while ((int)points.size() < total)
+        {
+            const int x = rng.uniform(0, range), y = rng.uniform(0, range);
+            if (used(y, x))
+                continue; // keep the points distinct
+            used(y, x) = 1;
+
+            Point p(sign * x, sign * y);
+            Point2f scaled_p(sign * (1.f + x * scale), sign * (1.f + y * scale));
+            points.push_back(p);
+            pointsf.push_back(scaled_p);
+        }
+
+        for (int clockwise = 0; clockwise < 2; ++clockwise)
+        {
+            SCOPED_TRACE(cv::format("clockwise %d", clockwise));
+
+            std::vector<int> hull, hullf;
+            convexHull(points, hull, clockwise != 0, false);
+            convexHull(pointsf, hullf, clockwise != 0, false);
+            ASSERT_EQ(hull, hullf);
+
+            std::vector<Point2f> hullf_points;
+            convexHull(pointsf, hullf_points, clockwise != 0, true);
+            ASSERT_EQ(hullf.size(), hullf_points.size());
+            for (size_t i = 0; i < hullf.size(); ++i)
+                EXPECT_EQ(pointsf[hullf[i]], hullf_points[i]);
+        }
+    }
+}
+
+// The hull indices must stay the same when both coordinates are multiplied by a large factor.
+TEST(Imgproc_ConvexHull, scaled_points)
+{
+    RNG& rng = TS::ptr()->get_rng();
+    const int SCALE = 1000;
+
+    for (int iter = 0; iter < 100; ++iter)
+    {
+        SCOPED_TRACE(cv::format("iteration %d", iter));
+
+        // a flat or a tall grid, the points are dense along its short side
+        int long_side = rng.uniform(10, 200), short_side = rng.uniform(2, long_side);
+        int w = iter % 2 == 0 ? long_side : short_side;
+        int h = iter % 2 == 0 ? short_side : long_side;
+        int total = rng.uniform(short_side, 2 * short_side + 10);
+
+        std::vector<Point> points, scaled;
+        Mat_<uchar> used(h, w, (uchar)0);
+        while ((int)points.size() < total)
+        {
+            int x = rng.uniform(0, w), y = rng.uniform(0, h);
+            if (used(y, x))
+                continue; // keep the points distinct
+            used(y, x) = 1;
+            Point p(x - w / 2, y - h / 2);
+            points.push_back(p);
+            scaled.push_back(p * SCALE);
+        }
+
+        std::vector<int> hull, hull_scaled;
+        convexHull(points, hull, false, false);
+        convexHull(scaled, hull_scaled, false, false);
+        ASSERT_EQ(hull, hull_scaled) << "counter-clockwise";
+
+        convexHull(points, hull, true, false);
+        convexHull(scaled, hull_scaled, true, false);
+        ASSERT_EQ(hull, hull_scaled) << "clockwise";
+    }
+}
+
+// Points on the vertical line x = 0, where some of the zeros are negative, some positive.
+TEST(Imgproc_ConvexHull, float_signed_zero_x)
+{
+    const int total = 128; // fewer float points go to std::sort
+
+    std::vector<Point2f> points;
+    for (int i = 0; i < total; ++i)
+    {
+        const float zero = i % 2 == 0 ? 0.f : -0.f;
+        points.push_back(Point2f(zero, (float)(i + 1)));
+    }
+
+    std::vector<int> hull;
+    convexHull(points, hull, false, false);
+    std::sort(hull.begin(), hull.end());
+    EXPECT_EQ(std::vector<int>({0, total - 1}), hull);
+}
+
+// Points on the horizontal line y = 0, where some of the zeros are negative, some positive.
+TEST(Imgproc_ConvexHull, float_signed_zero_y)
+{
+    const int total = 128; // fewer float points go to std::sort
+
+    std::vector<Point2f> points;
+    for (int i = 0; i < total; ++i)
+    {
+        const float zero = i % 2 == 0 ? 0.f : -0.f;
+        points.push_back(Point2f((float)(i + 1), zero));
+    }
+
+    std::vector<int> hull;
+    convexHull(points, hull, false, false);
+    std::sort(hull.begin(), hull.end());
+    EXPECT_EQ(std::vector<int>({0, total - 1}), hull);
+}
+
 static
 bool checkMinAreaRect(const RotatedRect& rr, const Mat& c, double eps = 0.5f)
 {
@@ -612,6 +747,71 @@ TEST(Imgproc_PointPolygonTest, regression_10222)
     EXPECT_GT(result, 0) << "Desired result: point is inside polygon - actual result: point is not inside polygon";
 }
 
+TEST(Imgproc_PointPolygonTest, large_integer_coordinates)
+{
+    const int lo = -2147483647 - 1;
+    const int hi = 2147483647;
+
+    // Original reproducer: the origin is strictly inside.
+    vector<Point> square = {
+        Point(-1073741824, -1073741824),
+        Point( 1073741824, -1073741824),
+        Point( 1073741824,  1073741824),
+        Point(-1073741824,  1073741824)
+    };
+
+    EXPECT_EQ(1.0, cv::pointPolygonTest(square, Point2f(0, 0), false));
+
+    vector<Point> reversed(square.rbegin(), square.rend());
+    EXPECT_EQ(1.0, cv::pointPolygonTest(reversed, Point2f(0, 0), false));
+
+    // Full signed 32-bit coordinate range.
+    vector<Point> fullRange = {
+        Point(lo, lo), Point(hi, lo),
+        Point(hi, hi), Point(lo, hi)
+    };
+
+    EXPECT_EQ(1.0, cv::pointPolygonTest(fullRange, Point2f(0, 0), false));
+    EXPECT_EQ(0.0, cv::pointPolygonTest(fullRange, Point2f((float)lo, 0), false));
+
+    vector<Point> fullRangeReversed(fullRange.rbegin(), fullRange.rend());
+    EXPECT_EQ(1.0, cv::pointPolygonTest(fullRangeReversed, Point2f(0, 0), false));
+    EXPECT_EQ(0.0, cv::pointPolygonTest(fullRangeReversed, Point2f((float)lo, 0), false));
+
+    // Large cross-product comparison; test both polygon windings.
+    vector<Point> largeTriangle = {
+        Point(0, lo),
+        Point(hi, hi),
+        Point(lo, hi)
+    };
+
+    EXPECT_EQ(-1.0, cv::pointPolygonTest(
+        largeTriangle, Point2f((float)lo, 0), false));
+
+    vector<Point> largeTriangleReversed(
+        largeTriangle.rbegin(), largeTriangle.rend());
+
+    EXPECT_EQ(-1.0, cv::pointPolygonTest(
+        largeTriangleReversed, Point2f((float)lo, 0), false));
+
+    // Full-range near-collinear edge: exact determinant is 1.
+    vector<Point> nearCollinear = {
+        Point(-2147483647 - 1, -2147483647),
+        Point(2147483647, 2147483646),
+        Point(0, 1)
+    };
+    EXPECT_EQ(1.0, cv::pointPolygonTest(nearCollinear, Point2f(0, 0), false));
+
+    // Ordinary coordinates: inside, outside, and boundary.
+    vector<Point> ordinary = {
+        Point(0, 0), Point(10, 0),
+        Point(10, 10), Point(0, 10)
+    };
+    EXPECT_EQ(1.0, cv::pointPolygonTest(ordinary, Point2f(5, 5), false));
+    EXPECT_EQ(-1.0, cv::pointPolygonTest(ordinary, Point2f(20, 5), false));
+    EXPECT_EQ(0.0, cv::pointPolygonTest(ordinary, Point2f(0, 5), false));
+}
+
 TEST(Imgproc_minEnclosingTriangle, regression_17585)
 {
     const int N = 3;
@@ -643,6 +843,97 @@ TEST(Imgproc_minEnclosingTriangle, regression_mat_with_diff_channels)
 
     EXPECT_NO_THROW(minEnclosingTriangle(points1xN, triangle));
     EXPECT_NO_THROW(minEnclosingTriangle(pointsNx1, triangle));
+}
+
+// Area of the convex hull in double precision. The differences of float coordinates and their products are
+// exact in double, so unlike convexHull() on float points this is right for nearly collinear points.
+static double exactConvexHullArea(vector<Point2f> points)
+{
+    std::sort(points.begin(), points.end(), [](const Point2f& a, const Point2f& b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
+    vector<Point2f> hull(2 * points.size());
+    size_t k = 0;
+    for (int pass = 0; pass < 2; pass++)
+    {
+        const size_t start = k;
+        for (size_t i = 0; i < points.size(); i++)
+        {
+            const Point2f& p = pass == 0 ? points[i] : points[points.size() - 1 - i];
+            while (k >= start + 2 &&
+                   ((double)hull[k - 1].x - hull[k - 2].x) * ((double)p.y - hull[k - 2].y) -
+                   ((double)hull[k - 1].y - hull[k - 2].y) * ((double)p.x - hull[k - 2].x) <= 0)
+                k--;
+            hull[k++] = p;
+        }
+        k--;  // the last point of a chain is the first of the next one
+    }
+    hull.resize(k);
+    double area = 0;
+    for (size_t i = 0; i < hull.size(); i++)
+    {
+        const Point2f& p = hull[i];
+        const Point2f& q = hull[(i + 1) % hull.size()];
+        area += (double)p.x * q.y - (double)q.x * p.y;
+    }
+    return std::abs(area) / 2;
+}
+
+// Nearly collinear float points used to send the algorithm into an endless loop. The convex hull of
+// each set has a small but non-zero area, so a minimum enclosing triangle exists and has to be returned.
+TEST(Imgproc_minEnclosingTriangle, nearly_collinear_points)
+{
+    const vector<Point2f> sets[] = {
+        vector<Point2f>{Point2f(45.4611397f, 127.84198f), Point2f(90.790451f, 263.829926f), Point2f(22.3418026f, 58.4839745f), Point2f(75.3010254f, 217.361633f)},
+        vector<Point2f>{Point2f(45.1573868f, 130.187454f), Point2f(76.6496582f, 224.664261f), Point2f(26.0454617f, 72.8516769f), Point2f(16.5287418f, 44.3015137f), Point2f(29.6532612f, 83.6750717f)},
+        vector<Point2f>{Point2f(83.5745926f, 53.0253334f), Point2f(77.1588211f, 49.8174477f), Point2f(48.8217621f, 35.6489182f), Point2f(33.4582901f, 27.9671803f), Point2f(65.8952713f, 44.1856728f), Point2f(20.3496151f, 21.4128437f)},
+        vector<Point2f>{Point2f(1.43398392f, -25.7221832f), Point2f(23.3293915f, 30.0517845f), Point2f(8.52229023f, -7.66620731f), Point2f(81.3048782f, 177.732208f)}
+    };
+
+    for (size_t i = 0; i < sizeof(sets) / sizeof(sets[0]); i++)
+    {
+        vector<Point2f> triangle;
+        double area = -1;
+
+        ASSERT_NO_THROW(area = minEnclosingTriangle(sets[i], triangle)) << "set " << i;
+        ASSERT_EQ(3u, triangle.size()) << "set " << i;
+        // the area of the minimum enclosing triangle of a convex polygon is between one and two times its area
+        const double hullArea = exactConvexHullArea(sets[i]);
+        ASSERT_GT(hullArea, 0.0) << "set " << i;
+        EXPECT_GE(area, hullArea) << "set " << i;
+        EXPECT_LE(area, 2 * hullArea) << "set " << i;
+        for (size_t j = 0; j < sets[i].size(); j++)
+            EXPECT_GE(pointPolygonTest(triangle, sets[i][j], true), -1e-3) << "set " << i << " point " << j;
+    }
+}
+
+TEST(Imgproc_minEnclosingTriangle, unit_square)
+{
+    const vector<Point2f> points = {Point2f(0, 0), Point2f(1, 0), Point2f(1, 1), Point2f(0, 1)};
+    vector<Point2f> triangle;
+
+    const double area = minEnclosingTriangle(points, triangle);
+
+    EXPECT_NEAR(2.0, area, 1e-5);
+    EXPECT_EQ(3u, triangle.size());
+}
+
+// The tolerances of the algorithm are absolute. For a small polygon the first pass finds no triangle
+// (side 1e-3) or the vertices of the triangle never settle (side 1e-6), but the area is 2 * side^2 for any size.
+TEST(Imgproc_minEnclosingTriangle, tiny_squares)
+{
+    const float sides[] = {3e-3f, 1e-3f, 1e-4f, 1e-6f};
+    for (size_t i = 0; i < sizeof(sides) / sizeof(sides[0]); i++)
+    {
+        const double side = sides[i];
+        const vector<Point2f> square = {Point2f(0, 0), Point2f(sides[i], 0), Point2f(sides[i], sides[i]), Point2f(0, sides[i])};
+        vector<Point2f> triangle;
+        double area = -1;
+
+        ASSERT_NO_THROW(area = minEnclosingTriangle(square, triangle)) << "side " << side;
+        ASSERT_EQ(3u, triangle.size()) << "side " << side;
+        EXPECT_NEAR(2 * side * side, area, 2 * side * side * 1e-3) << "side " << side;
+        for (size_t j = 0; j < square.size(); j++)
+            EXPECT_GE(pointPolygonTest(triangle, square[j], true), -1e-4 * side) << "side " << side << " point " << j;
+    }
 }
 
 //==============================================================================
@@ -1263,6 +1554,34 @@ TEST(minEnclosingPolygon, pentagon)
     }
 }
 
+TEST(minEnclosingPolygon, regression_31366_int_points)
+{
+    std::vector<cv::Point> ptsInt = { {0, 0}, {10, 0}, {12, 6}, {5, 10}, {-2, 6} };
+    std::vector<cv::Point2f> ptsFloat(ptsInt.begin(), ptsInt.end());
+
+    std::vector<cv::Point2f> kgonInt, kgonFloat;
+    double areaInt = 0.0;
+    double areaFloat = 0.0;
+
+    EXPECT_NO_THROW(areaInt = minEnclosingConvexPolygon(ptsInt, kgonInt, 4));
+    EXPECT_NO_THROW(areaFloat = minEnclosingConvexPolygon(ptsFloat, kgonFloat, 4));
+    EXPECT_EQ(kgonInt.size(), (size_t)4);
+    EXPECT_NEAR(areaInt, areaFloat, 1e-4);
+
+    // 1-channel Nx2 CV_32S matrix and n == k case
+    cv::Mat ptsMat(4, 2, CV_32SC1);
+    ptsMat.at<int>(0, 0) = 0;  ptsMat.at<int>(0, 1) = 0;
+    ptsMat.at<int>(1, 0) = 10; ptsMat.at<int>(1, 1) = 0;
+    ptsMat.at<int>(2, 0) = 10; ptsMat.at<int>(2, 1) = 10;
+    ptsMat.at<int>(3, 0) = 0;  ptsMat.at<int>(3, 1) = 10;
+
+    std::vector<cv::Point2f> kgonMat;
+    double areaMat = 0.0;
+    EXPECT_NO_THROW(areaMat = minEnclosingConvexPolygon(ptsMat, kgonMat, 4));
+    EXPECT_EQ(kgonMat.size(), (size_t)4);
+    EXPECT_NEAR(areaMat, 100.0, 1e-4);
+}
+
 TEST(Imgproc_minAreaRect, reproducer_21482)
 {
     const int N = 4;
@@ -1363,6 +1682,23 @@ INSTANTIATE_TEST_CASE_P(Imgproc, convexHull_monotonous,
         ),
         testing::Bool()
 ));
+
+TEST(Imgproc_isContourConvex, large_int_coordinates)
+{
+    // Coordinates > sqrt(INT_MAX) (~46340) overflow 32-bit int cross products dx * dy0
+    const int s = 50000;
+    std::vector<Point> convexCCW = { Point(0, 0), Point(s, 0), Point(s, s), Point(0, s) };
+    std::vector<Point> convexCW  = { Point(0, 0), Point(0, s), Point(s, s), Point(s, 0) };
+    std::vector<Point> nonConvex = { Point(0, 0), Point(s, 0), Point(s / 2, s / 2), Point(s, s), Point(0, s) };
+    EXPECT_TRUE(cv::isContourConvex(convexCCW));
+    EXPECT_TRUE(cv::isContourConvex(convexCW));
+    EXPECT_FALSE(cv::isContourConvex(nonConvex));
+
+    // Also verify float precision path and edge cases
+    std::vector<Point2f> convexFloat = { Point2f(0.f, 0.f), Point2f(50000.f, 0.f), Point2f(50000.f, 50000.f), Point2f(0.f, 50000.f) };
+    EXPECT_TRUE(cv::isContourConvex(convexFloat));
+    EXPECT_FALSE(cv::isContourConvex(std::vector<Point>{ Point(0, 0), Point(s, 0), Point(2 * s, 0) }));
+}
 
 }} // namespace
 

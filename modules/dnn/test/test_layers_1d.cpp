@@ -955,6 +955,91 @@ TEST(Layer_Reshape_Test, Accuracy_1D)
     normAssert(output_ref, outputs[0]);
 }
 
+TEST(Layer_Trilu, TallMatrix)
+{
+    Mat input = Mat_<float>({4, 2}, {1, 2,
+                                     3, 4,
+                                     5, 6,
+                                     7, 8});
+
+    auto runTrilu = [&](bool upper, int64_t k) {
+        LayerParams lp;
+        lp.type = "Trilu";
+        lp.name = "trilu";
+        lp.set("upper", upper);
+        Ptr<Layer> layer = TriluLayer::create(lp);
+
+        std::vector<Mat> inputs{input, Mat(MatShape{1}, CV_64S, Scalar(k))}, outputs;
+        runLayer(layer, inputs, outputs);
+        return outputs[0];
+    };
+
+    Mat triu = Mat_<float>({4, 2}, {1, 2,
+                                    0, 4,
+                                    0, 0,
+                                    0, 0});
+    normAssert(triu, runTrilu(true, 0));
+
+    Mat tril = Mat_<float>({4, 2}, {0, 0,
+                                    0, 0,
+                                    5, 0,
+                                    7, 8});
+    normAssert(tril, runTrilu(false, -2));
+
+    Mat tril0 = Mat_<float>({4, 2}, {1, 0,
+                                     3, 4,
+                                     5, 6,
+                                     7, 8});
+    normAssert(tril0, runTrilu(false, 0));
+}
+
+TEST(Layer_Trilu, LargeInt64DiagonalOffset)
+{
+    Mat input = Mat_<float>({3, 4}, {1, 2, 3, 4,
+                                     5, 6, 7, 8,
+                                     9, 10, 11, 12});
+    Mat zeros = Mat::zeros(3, 4, CV_32F);
+
+    auto runTrilu = [&](bool upper, int64_t k) {
+        LayerParams lp;
+        lp.type = "Trilu";
+        lp.name = "trilu_int64_k";
+        lp.set("upper", upper);
+        Ptr<Layer> layer = TriluLayer::create(lp);
+
+        Mat kMat(MatShape{1}, CV_64S);
+        kMat.at<int64_t>(0) = k;
+        std::vector<Mat> inputs{input, kMat}, outputs;
+        runLayer(layer, inputs, outputs);
+        return outputs[0];
+    };
+
+    const int64_t largePos[] = {
+        std::numeric_limits<int32_t>::max(),
+        (int64_t)1 << 32,
+        std::numeric_limits<int64_t>::max()
+    };
+    const int64_t largeNeg[] = {
+        std::numeric_limits<int32_t>::min(),
+        -((int64_t)1 << 32),
+        std::numeric_limits<int64_t>::min()
+    };
+
+    for (int64_t k : largePos)
+    {
+        SCOPED_TRACE(cv::format("largePos k=%lld", (long long)k));
+        normAssert(zeros, runTrilu(true, k));
+        normAssert(input, runTrilu(false, k));
+    }
+
+    for (int64_t k : largeNeg)
+    {
+        SCOPED_TRACE(cv::format("largeNeg k=%lld", (long long)k));
+        normAssert(input, runTrilu(true, k));
+        normAssert(zeros, runTrilu(false, k));
+    }
+}
+
 typedef testing::TestWithParam<tuple<std::vector<int>>> Layer_Split_Test;
 TEST_P(Layer_Split_Test, Accuracy_01D)
 {
@@ -1071,6 +1156,28 @@ INSTANTIATE_TEST_CASE_P(/*nothing*/, Layer_Concat_Test,
     std::vector<int>({1})
 ));
 
+TEST(Layer_CumSum, EmptyAxis)
+{
+    // shape [2, 0, 3]: the scan axis (axis 1) has length 0
+    Mat input(MatShape{2, 0, 3}, CV_32F);
+
+    for (int reverse = 0; reverse <= 1; reverse++)
+    {
+        LayerParams lp;
+        lp.type = "CumSum";
+        lp.name = "cumsum";
+        lp.set("axis", 1);
+        lp.set("reverse", reverse);
+        Ptr<Layer> layer = CumSumLayer::create(lp);
+
+        std::vector<Mat> inputs{input}, outputs(1), internals;
+        outputs[0].create(MatShape{2, 0, 3}, CV_32F);
+        layer->forward(inputs, outputs, internals);
+
+        EXPECT_EQ(shape(outputs[0]), MatShape({2, 0, 3}));
+    }
+}
+
 typedef testing::TestWithParam<tuple<std::vector<int>, int>> Layer_Softmax_Test;
 TEST_P(Layer_Softmax_Test, Accuracy_01D) {
 
@@ -1168,6 +1275,125 @@ INSTANTIATE_TEST_CASE_P(/*nothing*/, Layer_Scatter_Test, Combine(
                                         std::make_tuple(1, std::vector<int>{1, 4})),
 /*reduce*/              testing::Values("none", "add", "mul", "max", "min")
 ));
+
+TEST(Layer_Scatter, NegativeAxisAndBounds)
+{
+    // 1. Negative axis (-1 on 2D [2, 4] -> axis 1)
+    {
+        LayerParams lp;
+        lp.type = "Scatter";
+        lp.name = "scatter_neg_axis";
+        lp.set("axis", -1);
+        lp.set("reduction", "none");
+        Ptr<ScatterLayer> layer = ScatterLayer::create(lp);
+
+        Mat data = Mat::zeros(MatShape{2, 4}, CV_32F);
+        int idxData[] = {3, 0, -1, 1};
+        Mat indices(MatShape{2, 2}, CV_32S, idxData);
+        float updData[] = {10.f, 20.f, 30.f, 40.f};
+        Mat updates(MatShape{2, 2}, CV_32F, updData);
+
+        std::vector<Mat> inputs{data, indices, updates}, outputs;
+        runLayer(layer, inputs, outputs);
+
+        float expectedData[] = {20.f, 0.f, 0.f, 10.f,
+                                0.f, 40.f, 0.f, 30.f};
+        Mat expected(MatShape{2, 4}, CV_32F, expectedData);
+        ASSERT_EQ(outputs.size(), (size_t)1);
+        normAssert(expected, outputs[0]);
+    }
+
+    // 2. Out-of-bounds positive/negative indices must throw instead of wrapping modulo dim
+    {
+        LayerParams lp;
+        lp.type = "Scatter";
+        lp.name = "scatter_oob_index";
+        lp.set("axis", -1);
+        lp.set("reduction", "none");
+        Ptr<ScatterLayer> layer = ScatterLayer::create(lp);
+
+        Mat data = Mat::zeros(MatShape{32, 4}, CV_32F);
+        Mat updates = Mat::ones(MatShape{32, 4}, CV_32F);
+        for (int badIdx : {4, -5})
+        {
+            Mat indices = Mat::zeros(MatShape{32, 4}, CV_32S);
+            indices.at<int>(17, 2) = badIdx;
+            std::vector<Mat> inputs{data, indices, updates}, outputs;
+            EXPECT_THROW(runLayer(layer, inputs, outputs), cv::Exception) << "badIdx=" << badIdx;
+        }
+    }
+
+    // 3. Out-of-range axis must throw
+    for (int badAxis : {2, -3})
+    {
+        LayerParams lp;
+        lp.type = "Scatter";
+        lp.name = "scatter_bad_axis";
+        lp.set("axis", badAxis);
+        Ptr<ScatterLayer> layer = ScatterLayer::create(lp);
+
+        Mat data = Mat::zeros(MatShape{2, 4}, CV_32F);
+        Mat indices = Mat::zeros(MatShape{2, 2}, CV_32S);
+        Mat updates = Mat::ones(MatShape{2, 2}, CV_32F);
+        std::vector<Mat> inputs{data, indices, updates}, outputs;
+        EXPECT_THROW(runLayer(layer, inputs, outputs), cv::Exception) << "badAxis=" << badAxis;
+    }
+}
+
+TEST(Layer_Scatter, ReductionDataRace)
+{
+    // Duplicate target indices with reduction="add" must not race across threads.
+    // Use non-negative axes and shapes where flattening splits a single scatter slice across stripes:
+    // - axis=0 on [4096, 2]: every stripe writes to output[0, 0..1]
+    // - axis=1 on [1, 16384]: all stripes split row 0 and write to output[0, 0]
+    {
+        const int M = 4096, N = 2;
+        LayerParams lp;
+        lp.type = "Scatter";
+        lp.name = "scatter_dup_add_axis0";
+        lp.set("axis", 0);
+        lp.set("reduction", "add");
+        Ptr<ScatterLayer> layer = ScatterLayer::create(lp);
+
+        Mat data = Mat::zeros(MatShape{M, N}, CV_32F);
+        Mat indices = Mat::zeros(MatShape{M, N}, CV_32S);
+        Mat updates(MatShape{M, N}, CV_32F, Scalar::all(1.f));
+
+        for (int iter = 0; iter < 5; ++iter)
+        {
+            std::vector<Mat> inputs{data, indices, updates}, outputs;
+            runLayer(layer, inputs, outputs);
+            ASSERT_EQ(outputs.size(), (size_t)1);
+            for (int c = 0; c < N; ++c)
+            {
+                EXPECT_FLOAT_EQ(outputs[0].at<float>(0, c), static_cast<float>(M)) << "iter=" << iter << " c=" << c;
+                EXPECT_FLOAT_EQ(outputs[0].at<float>(1, c), 0.f) << "iter=" << iter << " c=" << c;
+            }
+        }
+    }
+    {
+        const int N = 16384;
+        LayerParams lp;
+        lp.type = "Scatter";
+        lp.name = "scatter_dup_add_axis1";
+        lp.set("axis", 1);
+        lp.set("reduction", "add");
+        Ptr<ScatterLayer> layer = ScatterLayer::create(lp);
+
+        Mat data = Mat::zeros(MatShape{1, N}, CV_32F);
+        Mat indices = Mat::zeros(MatShape{1, N}, CV_32S);
+        Mat updates(MatShape{1, N}, CV_32F, Scalar::all(1.f));
+
+        for (int iter = 0; iter < 5; ++iter)
+        {
+            std::vector<Mat> inputs{data, indices, updates}, outputs;
+            runLayer(layer, inputs, outputs);
+            ASSERT_EQ(outputs.size(), (size_t)1);
+            EXPECT_FLOAT_EQ(outputs[0].at<float>(0, 0), static_cast<float>(N)) << "iter=" << iter;
+            EXPECT_FLOAT_EQ(outputs[0].at<float>(0, 1), 0.f) << "iter=" << iter;
+        }
+    }
+}
 
 
 
@@ -1297,6 +1523,39 @@ INSTANTIATE_TEST_CASE_P(/*nothing*/, Layer_Reduce_Test, Combine(
     Values("max", "min", "mean", "sum", "sum_square", "l1", "l2", "prod", "log_sum", "log_sum_exp"),
     Values(0, 1))
 );
+
+TEST(Layer_Reduce, RejectInvalidInput)
+{
+    const MatShape valid({2, 3}), scalar = MatShape::scalar();
+    std::vector<MatShape> outShapes, tempShapes;
+    std::vector<dnn::MatType> outTypes, tempTypes;
+
+    for (const std::vector<int>& axes : std::vector<std::vector<int> >{{}, {0}})
+    {
+        SCOPED_TRACE(axes.empty() ? "no axes" : "axis 0");
+        LayerParams lp;
+        lp.set("reduce", "max");
+        lp.set("axes", DictValue::arrayInt(axes.data(), (int)axes.size()));
+        Ptr<Layer> layer = ReduceLayer::create(lp);
+
+        for (const MatShape& empty : {MatShape({0, 3}), MatShape({2, 0}), MatShape()})
+            CV_TEST_EXPECT_EXCEPTION_MESSAGE(layer->getMemoryShapes({empty}, 1, outShapes, tempShapes), "input without elements is not supported");
+
+        CV_TEST_EXPECT_EXCEPTION_MESSAGE(layer->getMemoryShapes({}, 1, outShapes, tempShapes), "exactly one input is expected");
+        CV_TEST_EXPECT_EXCEPTION_MESSAGE(layer->getMemoryShapes({valid, valid}, 1, outShapes, tempShapes), "exactly one input is expected");
+        CV_TEST_EXPECT_EXCEPTION_MESSAGE(layer->getTypes({}, 1, 0, outTypes, tempTypes), "exactly one input is expected");
+        CV_TEST_EXPECT_EXCEPTION_MESSAGE(layer->getTypes({CV_32F, CV_32F}, 1, 0, outTypes, tempTypes), "exactly one input is expected");
+
+        if (axes.empty())
+        {
+            layer->getMemoryShapes({scalar}, 1, outShapes, tempShapes);
+            ASSERT_EQ(outShapes.size(), (size_t)1);
+            EXPECT_TRUE(outShapes[0].isScalar());
+        }
+        else
+            CV_TEST_EXPECT_EXCEPTION_MESSAGE(layer->getMemoryShapes({scalar}, 1, outShapes, tempShapes), "scalar input has no axes to reduce");
+    }
+}
 
 
 typedef testing::TestWithParam<tuple<std::vector<int>>> Layer_Permute_Test;
@@ -1719,6 +1978,155 @@ TEST(Layer_Einsum, DynamicLeadingDimensionReusesLayer)
     }
 }
 
+// subscripts may use uppercase letters as well as lowercase ones
+TEST(Layer_Einsum, UppercaseSubscripts)
+{
+    LayerParams lp;
+    lp.type = "Einsum";
+    lp.name = "uppercase_subscripts";
+    lp.set("equation", "Ij,jK->IK");
+    Ptr<Layer> layer = EinsumLayer::create(lp);
+
+    float aData[] = {1, 2, 3,
+                     4, 5, 6};
+    float bData[] = {1, 0,
+                     0, 1,
+                     1, 1};
+    float expectedData[] = {4, 5,
+                            10, 11};
+    Mat a(2, 3, CV_32F, aData), b(3, 2, CV_32F, bData), expected(2, 2, CV_32F, expectedData);
+    std::vector<Mat> inputs{a, b}, outputs;
+    runLayer(layer, inputs, outputs);
+
+    ASSERT_EQ(outputs.size(), (size_t)1);
+    normAssert(outputs[0], expected);
+}
+
+TEST(Layer_Einsum, Diagonal2DAndLeadingDims)
+{
+    // 2D diagonal ("ii->i") and trace ("ii->")
+    {
+        float data[] = {1, 2, 3, 4,
+                        5, 6, 7, 8,
+                        9, 10, 11, 12,
+                        13, 14, 15, 16};
+        Mat input(4, 4, CV_32F, data);
+
+        LayerParams lpDiag;
+        lpDiag.type = "Einsum";
+        lpDiag.name = "diag_2d";
+        lpDiag.set("equation", "ii->i");
+        Ptr<Layer> diagLayer = EinsumLayer::create(lpDiag);
+
+        std::vector<Mat> inputs{input}, outputs;
+        runLayer(diagLayer, inputs, outputs);
+        ASSERT_EQ(outputs.size(), (size_t)1);
+        EXPECT_EQ(shape(outputs[0]), MatShape({4}));
+        float expectedDiagData[] = {1, 6, 11, 16};
+        Mat expectedDiag(MatShape{4}, CV_32F, expectedDiagData);
+        normAssert(outputs[0], expectedDiag);
+
+        LayerParams lpTrace;
+        lpTrace.type = "Einsum";
+        lpTrace.name = "trace_2d";
+        lpTrace.set("equation", "ii->");
+        Ptr<Layer> traceLayer = EinsumLayer::create(lpTrace);
+
+        outputs.clear();
+        runLayer(traceLayer, inputs, outputs);
+        ASSERT_EQ(outputs.size(), (size_t)1);
+        EXPECT_NEAR(outputs[0].at<float>(0), 34.f, 1e-5f);
+
+        // Non-contiguous 2D ROI ("ii->i")
+        Mat roi = input(Rect(1, 1, 2, 2));
+        ASSERT_FALSE(roi.isContinuous());
+        std::vector<Mat> roiInputs{roi}, roiOutputs;
+        runLayer(diagLayer, roiInputs, roiOutputs);
+        ASSERT_EQ(roiOutputs.size(), (size_t)1);
+        EXPECT_EQ(shape(roiOutputs[0]), MatShape({2}));
+        float expectedRoiData[] = {6, 11};
+        Mat expectedRoi(MatShape{2}, CV_32F, expectedRoiData);
+        normAssert(roiOutputs[0], expectedRoi);
+    }
+
+    // 3D leading diagonal ("iij->ij"): second_dim == rank - 2 -> preserve_innermost_dim_val = true
+    {
+        Mat input(MatShape{3, 3, 4}, CV_32F);
+        float* ptr = input.ptr<float>();
+        for (int i = 0; i < 3 * 3 * 4; ++i)
+            ptr[i] = static_cast<float>(i + 1);
+
+        LayerParams lp;
+        lp.type = "Einsum";
+        lp.name = "diag_3d_iij";
+        lp.set("equation", "iij->ij");
+        Ptr<Layer> layer = EinsumLayer::create(lp);
+
+        std::vector<Mat> inputs{input}, outputs;
+        runLayer(layer, inputs, outputs);
+        ASSERT_EQ(outputs.size(), (size_t)1);
+        EXPECT_EQ(shape(outputs[0]), MatShape({3, 4}));
+
+        Mat expected(MatShape{3, 4}, CV_32F);
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 4; ++j)
+                expected.at<float>(i, j) = input.at<float>(i, i, j);
+        normAssert(outputs[0], expected);
+    }
+
+    // 3D triple repeated subscript ("iii->i") exercises both 3D leading diagonal and 2D diagonal
+    {
+        Mat input(MatShape{3, 3, 3}, CV_32F);
+        float* ptr = input.ptr<float>();
+        for (int i = 0; i < 27; ++i)
+            ptr[i] = static_cast<float>(i + 1);
+
+        LayerParams lp;
+        lp.type = "Einsum";
+        lp.name = "diag_3d_iii";
+        lp.set("equation", "iii->i");
+        Ptr<Layer> layer = EinsumLayer::create(lp);
+
+        std::vector<Mat> inputs{input}, outputs;
+        runLayer(layer, inputs, outputs);
+        ASSERT_EQ(outputs.size(), (size_t)1);
+        EXPECT_EQ(shape(outputs[0]), MatShape({3}));
+        float expectedData[] = {1, 14, 27};
+        Mat expected(MatShape{3}, CV_32F, expectedData);
+        normAssert(outputs[0], expected);
+    }
+
+    // 4D middle diagonal ("biij->bij"): rank > 3 and second_dim == rank - 2
+    {
+        Mat input(MatShape{2, 3, 3, 4}, CV_32F);
+        float* ptr = input.ptr<float>();
+        for (int i = 0; i < 2 * 3 * 3 * 4; ++i)
+            ptr[i] = static_cast<float>(i + 1);
+
+        LayerParams lp;
+        lp.type = "Einsum";
+        lp.name = "diag_4d_biij";
+        lp.set("equation", "biij->bij");
+        Ptr<Layer> layer = EinsumLayer::create(lp);
+
+        std::vector<Mat> inputs{input}, outputs;
+        runLayer(layer, inputs, outputs);
+        ASSERT_EQ(outputs.size(), (size_t)1);
+        EXPECT_EQ(shape(outputs[0]), MatShape({2, 3, 4}));
+
+        Mat expected(MatShape{2, 3, 4}, CV_32F);
+        for (int b = 0; b < 2; ++b)
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 4; ++j)
+                {
+                    int inIdx[4] = {b, i, i, j};
+                    int outIdx[3] = {b, i, j};
+                    expected.at<float>(outIdx) = input.at<float>(inIdx);
+                }
+        normAssert(outputs[0], expected);
+    }
+}
+
 TEST(Layer_TopK2, ZeroK)
 {
     Mat input(MatShape{2, 5}, CV_32F);
@@ -1761,5 +2169,65 @@ TEST(Layer_TopK2, ZeroK)
     }
 }
 
+TEST(Layer_Range, ZeroDelta)
+{
+    LayerParams lp;
+    lp.type = "Range";
+    lp.name = "range";
+    Ptr<Layer> layer = RangeLayer::create(lp);
+
+    for (int type : {CV_32F, CV_32S, CV_64S})
+    {
+        SCOPED_TRACE(typeToString(type));
+        Mat start(MatShape{1}, type, Scalar(0));
+        Mat limit(MatShape{1}, type, Scalar(5));
+        Mat delta(MatShape{1}, type, Scalar(0));
+        std::vector<Mat> inputs{start, limit, delta}, outputs(1), internals;
+        EXPECT_THROW(layer->forward(inputs, outputs, internals), cv::Exception);
+    }
+}
+
+TEST(Layer_CumProd, EmptyAxis)
+{
+    // shape [2, 0]: two rows with no elements, so the scan axis (axis 1) has length 0
+    Mat input(MatShape{2, 0}, CV_32F);
+
+    for (int reverse = 0; reverse <= 1; reverse++)
+    {
+        LayerParams lp;
+        lp.type = "CumProd";
+        lp.name = "cumprod";
+        lp.set("axis", 1);
+        lp.set("reverse", reverse);
+        Ptr<Layer> layer = CumProdLayer::create(lp);
+
+        std::vector<Mat> inputs{input}, outputs(1), internals;
+        outputs[0].create(MatShape{2, 0}, CV_32F);
+        layer->forward(inputs, outputs, internals);
+
+        EXPECT_EQ(shape(outputs[0]), MatShape({2, 0}));
+    }
+}
+
+TEST(Layer_Det, EmptyMatrices)
+{
+    // shape [3, 0, 0]: three 0x0 matrices
+    Mat input(MatShape{3, 0, 0}, CV_32F);
+
+    LayerParams lp;
+    lp.type = "Det";
+    lp.name = "det";
+    Ptr<Layer> layer = DetLayer::create(lp);
+
+    std::vector<Mat> inputs{input}, outputs(1), internals;
+    outputs[0].create(MatShape{3}, CV_32F);
+    outputs[0].setTo(Scalar(7));  // any value but 1, so the test sees whether forward() wrote it
+    layer->forward(inputs, outputs, internals);
+
+    // the determinant of a 0x0 matrix is 1
+    Mat expected(MatShape{3}, CV_32F, Scalar(1));
+    EXPECT_EQ(shape(outputs[0]), MatShape({3}));
+    normAssert(expected, outputs[0]);
+}
 
 }}

@@ -353,8 +353,8 @@ HoughLinesSDiv( InputArray image, OutputArray lines, int type,
     float isrho = 1 / srho;
     float istheta = 1 / stheta;
 
-    int rn = cvFloor( std::sqrt( (double)w * w + (double)h * h ) * irho );
-    int tn = cvFloor( 2 * CV_PI * itheta );
+    int rn = std::max( cvFloor( std::sqrt( (double)w * w + (double)h * h ) * irho ), 1 );
+    int tn = std::max( cvFloor( 2 * CV_PI * itheta ), 1 );
 
     lst.push_back(hough_index(threshold, -1.f, 0.f));
 
@@ -562,7 +562,7 @@ HoughLinesProbabilistic( Mat& image,
         IppPointPolar delta = { rho, theta };
         IppiHoughProbSpec* pSpec;
         int bufferSize, specSize;
-        int ipp_linesMax = std::min(linesMax, numangle*numrho);
+        int ipp_linesMax = std::min(linesMax, numangle*std::max(numrho, 1));
         int linesCount = 0;
         lines.resize(ipp_linesMax);
         IppStatus ok = ippiHoughProbLineGetSize_8u_C1R(srcSize, delta, &specSize, &bufferSize);
@@ -584,7 +584,8 @@ HoughLinesProbabilistic( Mat& image,
     }
 #endif
 
-    Mat accum = Mat::zeros( numangle, numrho, CV_32SC1 );
+    // one extra bin on each side, as in HoughLinesStandard(), because the rounding can put a bin just outside of [0, numrho)
+    Mat accum = Mat::zeros( numangle, numrho + 2, CV_32SC1 );
     Mat mask( height, width, CV_8UC1 );
     AutoBuffer<float> trigtab(numangle*2);
 
@@ -639,11 +640,11 @@ HoughLinesProbabilistic( Mat& image,
             continue;
 
         // update accumulator, find the most probable line
-        for( int n = 0; n < numangle; n++, adata += numrho )
+        for( int n = 0; n < numangle; n++, adata += numrho + 2 )
         {
             int r = cvRound( j * ttab[n*2] + i * ttab[n*2+1] );
             r += (numrho - 1) / 2;
-            int val = ++adata[r];
+            int val = ++adata[r + 1];
             if( max_val < val )
             {
                 max_val = val;
@@ -760,11 +761,11 @@ HoughLinesProbabilistic( Mat& image,
                     if( good_line )
                     {
                         adata = accum.ptr<int>();
-                        for( int n = 0; n < numangle; n++, adata += numrho )
+                        for( int n = 0; n < numangle; n++, adata += numrho + 2 )
                         {
                             int r = cvRound( j1 * ttab[n*2] + i1 * ttab[n*2+1] );
                             r += (numrho - 1) / 2;
-                            adata[r]--;
+                            adata[r + 1]--;
                         }
                     }
                     *mdata = 0;
@@ -798,7 +799,7 @@ static bool ocl_makePointsList(InputArray _src, OutputArray _pointsList, InputOu
     ocl::Device dev = ocl::Device::getDefault();
 
     const int pixPerWI = 16;
-    int workgroup_size = min((int) dev.maxWorkGroupSize(), (src.cols + pixPerWI - 1)/pixPerWI);
+    int workgroup_size = std::min((int) dev.maxWorkGroupSize(), (src.cols + pixPerWI - 1)/pixPerWI);
     ocl::Kernel pointListKernel("make_point_list", ocl::imgproc::hough_lines_oclsrc,
                                 format("-D MAKE_POINTS_LIST -D GROUP_SIZE=%d -D LOCAL_SIZE=%d", workgroup_size, src.cols));
     if (pointListKernel.empty())
@@ -821,7 +822,7 @@ static bool ocl_fillAccum(InputArray _pointsList, OutputArray _accum, int total_
     ocl::Device dev = ocl::Device::getDefault();
 
     float irho = (float) (1 / rho);
-    int workgroup_size = min((int) dev.maxWorkGroupSize(), total_points);
+    int workgroup_size = std::min((int) dev.maxWorkGroupSize(), total_points);
 
     ocl::Kernel fillAccumKernel;
     size_t localThreads[2];
@@ -896,7 +897,7 @@ static bool ocl_HoughLines(InputArray _src, OutputArray _lines, double rho, doub
     if (getLinesKernel.empty())
         return false;
 
-    int linesMax = threshold > 0 ? min(total_points*numangle/threshold, OCL_MAX_LINES) : OCL_MAX_LINES;
+    int linesMax = threshold > 0 ? std::min(total_points*numangle/threshold, OCL_MAX_LINES) : OCL_MAX_LINES;
     UMat lines(linesMax, 1, CV_32FC2);
 
     getLinesKernel.args(ocl::KernelArg::ReadOnly(accum), ocl::KernelArg::WriteOnlyNoSize(lines),
@@ -906,7 +907,7 @@ static bool ocl_HoughLines(InputArray _src, OutputArray _lines, double rho, doub
     if (!getLinesKernel.run(2, globalThreads, NULL, false))
         return false;
 
-    int total_lines = min(counters.getMat(ACCESS_READ).at<int>(0, 1), linesMax);
+    int total_lines = std::min(counters.getMat(ACCESS_READ).at<int>(0, 1), linesMax);
     if (total_lines > 0)
         _lines.assign(lines.rowRange(Range(0, total_lines)));
     else
@@ -949,7 +950,7 @@ static bool ocl_HoughLinesP(InputArray _src, OutputArray _lines, double rho, dou
     if (getLinesKernel.empty())
         return false;
 
-    int linesMax = threshold > 0 ? min(total_points*numangle/threshold, OCL_MAX_LINES) : OCL_MAX_LINES;
+    int linesMax = threshold > 0 ? std::min(total_points*numangle/threshold, OCL_MAX_LINES) : OCL_MAX_LINES;
     UMat lines(linesMax, 1, CV_32SC4);
 
     getLinesKernel.args(ocl::KernelArg::ReadOnly(accum), ocl::KernelArg::ReadOnly(src),
@@ -960,7 +961,7 @@ static bool ocl_HoughLinesP(InputArray _src, OutputArray _lines, double rho, dou
     if (!getLinesKernel.run(2, globalThreads, NULL, false))
         return false;
 
-    int total_lines = min(counters.getMat(ACCESS_READ).at<int>(0, 1), linesMax);
+    int total_lines = std::min(counters.getMat(ACCESS_READ).at<int>(0, 1), linesMax);
     if (total_lines > 0)
         _lines.assign(lines.rowRange(Range(0, total_lines)));
     else
@@ -1358,8 +1359,8 @@ public:
         std::vector<int> centersLocal;
         bool singleThread = (boundaries == Range(1, accum.rows - 1));
 
-        startRow = max(1, startRow);
-        endRow = min(arows - 1, endRow);
+        startRow = std::max(1, startRow);
+        endRow = std::min(arows - 1, endRow);
 
         //Find possible circle centers
         for(int y = startRow; y < endRow; ++y )
@@ -1728,7 +1729,7 @@ static void HoughCirclesGradient(InputArray _image, OutputArray _circles,
 {
     CV_Assert(kernelSize == -1 || kernelSize == 3 || kernelSize == 5 || kernelSize == 7);
 
-    dp = max(dp, 1.f);
+    dp = std::max(dp, 1.f);
     float idp = 1.f/dp;
 
     Mat edges, dx, dy;
@@ -2357,7 +2358,8 @@ static void HoughCircles( InputArray _image, OutputArray _circles,
 
     CV_Assert(!_image.empty() && _image.type() == CV_8UC1 && (_image.isMat() || _image.isUMat()));
 
-    if( dp <= 0 || minDist <= 0 || param1 <= 0)
+    // written as !(x > 0), so that NaN is rejected as well
+    if( !(dp > 0) || !(minDist > 0) || !(param1 > 0) )
         CV_Error( Error::StsOutOfRange, "dp, min_dist and canny_threshold must be all positive numbers" );
 
     switch( method )
@@ -2367,7 +2369,7 @@ static void HoughCircles( InputArray _image, OutputArray _circles,
         int cannyThresh = cvRound(param1), accThresh = cvRound(param2), kernelSize = cvRound(param3);
         minRadius = std::max(0, minRadius);
 
-        if( param2 <= 0 )
+        if( !(param2 > 0) )
             CV_Error( Error::StsOutOfRange, "acc_threshold must be a positive number" );
 
         if(maxCircles < 0)
@@ -2394,7 +2396,7 @@ static void HoughCircles( InputArray _image, OutputArray _circles,
         break;
     case HOUGH_GRADIENT_ALT:
         {
-            if( param2 >= 1 )
+            if( !(param2 < 1) )
                 CV_Error( Error::StsOutOfRange, "when using HOUGH_GRADIENT_ALT method, param2 parameter must be smaller than 1.0" );
 
             std::vector<EstimatedCircle> circles;

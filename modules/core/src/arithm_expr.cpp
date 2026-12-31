@@ -203,11 +203,15 @@ int absdiffResultDepth(int depth)
 }
 
 // numpy-ish promotion of two KNOWN depths for the COMPUTE type (float dominates; the wider integer
-// otherwise, and - unlike promoteArith - two WIDE integers float-promote: promote2(16U,64S)=64F).
+// otherwise). Two integers of which one is 64-bit meet at promoteArith's integer type, as in numpy
+// (int64 + int32 -> int64, uint64 + uint32 -> uint64), so the op is not rounded through a double;
+// only uint64 with a signed integer, which no integer type holds, still promotes to 64F.
 // This is cv::add's "wtype": the type both operands are brought to before the op runs.
 static int promote2(int a, int b)
 {
     if (a == b) return a;
+    if (CV_IS_INT_TYPE(a) && CV_IS_INT_TYPE(b) && (CV_ELEM_SIZE1(a) == 8 || CV_ELEM_SIZE1(b) == 8))
+        return promoteArith(a, b);
 
     constexpr unsigned lbits = 3, lmask = (1u << lbits) - 1u;
     const uint64_t typelut = (uint64_t)((0ULL << CV_8U*lbits) | (0ULL << CV_8S*lbits) |
@@ -368,7 +372,7 @@ static bool constFits(const TExpr& e, int s, int d)
 // wide fallback per op family, then cast both operands and emit (direct, else wide+narrow). Operands
 // may be typed (INPUT/TEMP) or a flexible CONST (materialized at the compute depth here).
 // ---------------------------------------------------------------------------
-int TExpr::emitBinary(TOp op, int a, int b, int rdepth, const Scalar& params)
+int TExpr::emitBinary(TOp op, int a, int b, int rdepth, const Scalar& params, bool computeInResult)
 {
     // addWeighted a*alpha + b*beta + gamma (params = {alpha, beta, gamma}): ONE fused kernel (two v_fma).
     // Inputs are the same type T (cast to a common type if not). The kernel outputs T/f32 (small ints,
@@ -596,7 +600,7 @@ int TExpr::emitBinary(TOp op, int a, int b, int rdepth, const Scalar& params)
         depth = base; wide = CV_64F; break;
     case OP_MUL: case OP_DIV:
     {
-        depth = base;
+        depth = computeInResult ? result : base;
         const bool w = (depth==CV_32U || depth==CV_32S || depth==CV_64U ||
                         depth==CV_64S || depth==CV_64F);
         wide = w ? CV_64F : CV_32F;

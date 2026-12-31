@@ -42,6 +42,7 @@
 #include "precomp.hpp"
 #include "opencl_kernels_core.hpp"
 #include "umatrix.hpp"
+#include "accel/accel_impl.hpp"
 
 #include <opencv2/core/utils/tls.hpp>
 
@@ -345,6 +346,9 @@ UMat& UMat::operator=(const UMat& m)
 UMat UMat::clone() const
 {
     UMat m;
+    const accel::Device device = accel::getDevice(*this);
+    if (!device.empty())
+        m.createOn(device, shape(), type());    // the copy stays on the device
     copyTo(m);
     return m;
 }
@@ -674,6 +678,63 @@ void UMat::create(int d0, const int* _sizes, int _type, UMatUsageFlags _usageFla
     size.dims = dims = d0;
 }
 
+void UMat::createOn(const accel::Device& device, const MatShape& _shape, int _type, UMatUsageFlags _usageFlags)
+{
+    if (accel::getDevice(*this) != device)
+        release();      // create() alone would keep a buffer of the same size where it is
+    if (device.empty())
+    {
+        create(_shape, _type, _usageFlags);
+        return;
+    }
+    const MatShape shape0 = _shape;
+    _type = CV_MAT_TYPE(_type);
+    if (_usageFlags == cv::USAGE_DEFAULT)
+        _usageFlags = usageFlags;
+    if (u && _type == type() && _usageFlags == usageFlags && shape() == shape0)
+        return;
+    release();
+    if (shape0.dims < 0)
+        return;
+    usageFlags = _usageFlags;
+    flags = _type | MAGIC_VAL;
+    int one = 1;
+    setSize(*this, std::max(shape0.dims, 1), shape0.dims > 0 ? shape0.p : &one, 0, true);
+    offset = 0;
+    if (total() > 0)
+        u = device.impl()->allocator->allocate(device.impl(), dims, size.p, _type, step.p, usageFlags);
+    finalizeHdr(*this);
+    addref();
+    size.dims = dims = shape0.dims;
+    size.layout = shape0.layout;
+    size.C = shape0.C;
+}
+
+void UMat::createOn(const accel::Device& device, Size _size, int _type, UMatUsageFlags _usageFlags)
+{
+    createOn(device, MatShape({_size.height, _size.width}), _type, _usageFlags);
+}
+
+UMat UMat::upload(const accel::Device& device) const
+{
+    if (empty() || accel::getDevice(*this) == device)
+        return *this;
+    UMat dst;
+    dst.createOn(device, shape(), type());
+    copyTo(dst);
+    return dst;
+}
+
+UMat Mat::upload(const accel::Device& device) const
+{
+    UMat dst;
+    if (empty())
+        return dst;
+    dst.createOn(device, shape(), type());
+    copyTo(dst);
+    return dst;
+}
+
 void UMat::create(const std::vector<int>& _sizes, int _type, UMatUsageFlags _usageFlags)
 {
     create((int)_sizes.size(), _sizes.data(), _type, _usageFlags);
@@ -969,8 +1030,10 @@ UMat& UMat::adjustROI( int dtop, int dbottom, int dleft, int dright )
     Size wholeSize; Point ofs;
     size_t esz = elemSize();
     locateROI( wholeSize, ofs );
-    int row1 = std::min(std::max(ofs.y - dtop, 0), wholeSize.height), row2 = std::max(0, std::min(ofs.y + rows + dbottom, wholeSize.height));
-    int col1 = std::min(std::max(ofs.x - dleft, 0), wholeSize.width), col2 = std::max(0, std::min(ofs.x + cols + dright, wholeSize.width));
+    int row1 = (int)std::min<int64>(std::max<int64>((int64)ofs.y - dtop, 0), wholeSize.height);
+    int row2 = (int)std::max<int64>(0, std::min<int64>((int64)ofs.y + rows + dbottom, wholeSize.height));
+    int col1 = (int)std::min<int64>(std::max<int64>((int64)ofs.x - dleft, 0), wholeSize.width);
+    int col2 = (int)std::max<int64>(0, std::min<int64>((int64)ofs.x + cols + dright, wholeSize.width));
     if(row1 > row2)
         std::swap(row1, row2);
     if(col1 > col2)
@@ -1185,11 +1248,15 @@ Mat UMat::getMat(AccessFlag accessFlags) const
     if(!u)
         return Mat();
     // TODO Support ACCESS_READ (ACCESS_WRITE) without unnecessary data transfers
-    accessFlags |= ACCESS_RW;
+    // Accelerator memory does: a CPU read leaves the device copy current, and map() is called for
+    // every view, so a write view taken after read views upgrades the mapping.
+    const bool accelMemory = !!(u->flags & UMatData::ACCEL_MEMORY);
+    if (!accelMemory || !(accessFlags & ACCESS_RW))
+        accessFlags |= ACCESS_RW;
     UMatDataAutoLock autolock(u);
     try
     {
-        if(CV_XADD(&u->refcount, 1) == 0)
+        if(CV_XADD(&u->refcount, 1) == 0 || accelMemory)
             u->currAllocator->map(u, accessFlags);
         if (u->data != 0)
         {
@@ -1440,6 +1507,16 @@ UMat& UMat::setTo(InputArray _value, InputArray _mask)
 
 UMat& UMat::operator = (const Scalar& s)
 {
+    if( empty() )
+        return *this;
+
+    const int64* is = (const int64*)&s.val[0];
+    if( is[0] == 0 && is[1] == 0 && is[2] == 0 && is[3] == 0 && channels() > 4 )
+    {
+        getMat(ACCESS_WRITE).setZero();
+        return *this;
+    }
+    CV_CheckLE(channels(), 4, "A non-zero cv::Scalar can only initialize matrices with at most 4 channels; use setTo(InputArray) instead");
     setTo(s);
     return *this;
 }

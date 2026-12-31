@@ -85,6 +85,7 @@ performing mathematical computations, and managing memory efficiently within the
     @defgroup core_directx DirectX interoperability
     @defgroup core_eigen Eigen support
     @defgroup core_opencl OpenCL support
+    @defgroup core_accel Accelerators (non-CPU HAL)
     @defgroup core_va_intel Intel VA-API/OpenCL (CL-VA) interoperability
     @defgroup core_hal Hardware Acceleration Layer
     @{
@@ -254,6 +255,29 @@ CV_EXPORTS_W void copyMakeBorder(InputArray src, OutputArray dst,
                                  int top, int bottom, int left, int right,
                                  int borderType, const Scalar& value = Scalar() );
 
+/** @brief Copies an image and fills its constant border with one value per channel.
+
+The source ROI and destination follow the same rules as in #copyMakeBorder. With up to four
+channels, except for CV_64S and CV_64U sources, the values are passed to #copyMakeBorder as a
+Scalar, so its OpenCL and IPP paths apply. Otherwise the border is filled on the CPU.
+
+@param src Source image.
+@param dst Destination image of the same type as src and of size
+`Size(src.cols + left + right, src.rows + top + bottom)`.
+@param top Number of border pixels above the source.
+@param bottom Number of border pixels below the source.
+@param left Number of border pixels to the left of the source.
+@param right Number of border pixels to the right of the source.
+@param borderType #BORDER_CONSTANT, optionally combined with #BORDER_ISOLATED.
+@param borderValues Single-channel 1-D, row, or column vector with one element per source channel.
+Values are converted to the source depth with saturation where applicable.
+
+@sa copyMakeBorder
+*/
+CV_EXPORTS_W void copyMakeBorderWithBorderValues(InputArray src, OutputArray dst,
+                                                int top, int bottom, int left, int right,
+                                                int borderType, InputArray borderValues);
+
 /** @brief Calculates the per-element sum of two arrays or an array and a scalar.
 
 The function add calculates:
@@ -414,6 +438,8 @@ The function can also be emulated with a matrix expression, for example:
     ...
     A.row(0) = A.row(1)*2 + A.row(2);
 @endcode
+@note CV_Bool inputs are not supported: scaling a logical value is not meaningful. Convert the
+inputs to another type first.
 @param src1 first input array.
 @param alpha scale factor for the first array.
 @param src2 second input array of the same size and type as src1.
@@ -857,10 +883,10 @@ extremums are searched across the whole array or, if mask is not an empty array,
 array region. In case of a sparse matrix, the minimum is found among non-zero elements
 only. Multi-channel input is supported without mask and extremums indexes (should be nullptr).
 @note When minIdx is not NULL, it must have at least 2 elements (as well as maxIdx), even if src is
-a single-row or single-column matrix. In OpenCV (following MATLAB) each array has at least 2
-dimensions, i.e. single-column matrix is Mx1 matrix (and therefore minIdx/maxIdx will be
-(i1,0)/(i2,0)) and single-row matrix is 1xN matrix (and therefore minIdx/maxIdx will be
-(0,j1)/(0,j2)).
+a single-row, single-column or 1D matrix. A single-column matrix is an Mx1 matrix (and therefore
+minIdx/maxIdx will be (i1,0)/(i2,0)), a single-row matrix is a 1xN matrix (and therefore
+minIdx/maxIdx will be (0,j1)/(0,j2)), and a 1D matrix gives (j1,0)/(j2,0). If no element is found
+(for example, the mask is all zeros), every index is set to -1.
 @note NaN handling is left unspecified, see patchNaNs() and finiteMask().
 @param src input single-channel array.
 @param minVal pointer to the returned minimum value; NULL is used if not required.
@@ -894,6 +920,9 @@ obtained. For example, the function can be used to compute horizontal and vertic
 raster image. In case of #REDUCE_MAX and #REDUCE_MIN, the output image should have the same type as the source one.
 In case of #REDUCE_SUM, #REDUCE_SUM2 and #REDUCE_AVG, the output may have a larger element bit-depth to preserve accuracy.
 And multi-channel arrays are also supported in these two reduction modes.
+For CV_16F, CV_16BF, CV_Bool, CV_32U, CV_64U and CV_64S inputs on the CPU, #REDUCE_SUM, #REDUCE_AVG and #REDUCE_SUM2
+accumulate in float or double (double for 32- and 64-bit integers and for CV_64F output), so CV_64S and CV_64U sums
+beyond 2^53 are rounded. These three operations do not support CV_Bool output for such inputs.
 
 The following code demonstrates its usage for a single channel matrix.
 @snippet snippets/core_reduce.cpp example
@@ -945,6 +974,7 @@ input. The input may be non-continuous (e.g. a sub-array) and of any depth.
 The accumulation is done in the source type for #REDUCE_MAX and #REDUCE_MIN (in float for 16-bit
 floating-point types) and in float or double for the other operations (double for 32- and 64-bit
 integers, for CV_64F, and when the output depth is CV_64F).
+CV_Bool output is supported only for #REDUCE_MAX and #REDUCE_MIN.
 
 @code{.cpp}
     Mat blob(std::vector<int>{1, 256, 80, 80}, CV_32F), channelMeans;
@@ -1647,14 +1677,6 @@ or array and a scalar:
 @sa max, compare, inRange, minMaxLoc
 */
 CV_EXPORTS_W void min(InputArray src1, InputArray src2, OutputArray dst);
-/** @overload
-needed to avoid conflicts with const _Tp& std::min(const _Tp&, const _Tp&, _Compare)
-*/
-CV_EXPORTS void min(const Mat& src1, const Mat& src2, Mat& dst);
-/** @overload
-needed to avoid conflicts with const _Tp& std::min(const _Tp&, const _Tp&, _Compare)
-*/
-CV_EXPORTS void min(const UMat& src1, const UMat& src2, UMat& dst);
 
 /** @brief Calculates per-element maximum of two arrays or an array and a scalar.
 
@@ -1668,14 +1690,6 @@ or array and a scalar:
 @sa  min, compare, inRange, minMaxLoc, @ref MatrixExpressions
 */
 CV_EXPORTS_W void max(InputArray src1, InputArray src2, OutputArray dst);
-/** @overload
-needed to avoid conflicts with const _Tp& std::min(const _Tp&, const _Tp&, _Compare)
-*/
-CV_EXPORTS void max(const Mat& src1, const Mat& src2, Mat& dst);
-/** @overload
-needed to avoid conflicts with const _Tp& std::min(const _Tp&, const _Tp&, _Compare)
-*/
-CV_EXPORTS void max(const UMat& src1, const UMat& src2, UMat& dst);
 
 /** @brief Calculates a square root of array elements.
 
@@ -1840,9 +1854,9 @@ CV_EXPORTS_W bool checkRange(InputArray a, bool quiet = true, CV_OUT Point* pos 
 /** @brief Replaces NaNs (Not-a-Number values) in a matrix with the specified value.
 
 This function modifies the input matrix in-place.
-The input matrix must be of type `CV_16F`, `CV_16BF`, `CV_32F` or `CV_64F`; other types are not supported.
+The input matrix must be of type `CV_16F`, `CV_16BF`, `CV_32F`, `CV_64F`, `CV_8F_E4M3FN` or `CV_8F_E4M3FNUZ`; other types are not supported.
 
-@param a Input/output matrix (CV_16F, CV_16BF, CV_32F or CV_64F type).
+@param a Input/output matrix (CV_16F, CV_16BF, CV_32F, CV_64F, CV_8F_E4M3FN or CV_8F_E4M3FNUZ type).
 @param val Value used to replace NaNs (defaults to 0).
 */
 CV_EXPORTS_W void patchNaNs(InputOutputArray a, double val = 0);
@@ -1850,7 +1864,7 @@ CV_EXPORTS_W void patchNaNs(InputOutputArray a, double val = 0);
 /** @brief Generates a mask of finite float values, i.e. not NaNs nor Infs.
 
 An element is set to 255 (all 1-bits) if all channels are finite.
-@param src Input matrix, should contain CV_16F, CV_16BF, CV_32F or CV_64F elements of 1 to 4 channels
+@param src Input matrix, should contain CV_16F, CV_16BF, CV_32F, CV_64F, CV_8F_E4M3FN or CV_8F_E4M3FNUZ elements of 1 to 4 channels
 @param mask Output matrix of the same size as input of type CV_8UC1
 */
 CV_EXPORTS_W void finiteMask(InputArray src, OutputArray mask);
@@ -1897,8 +1911,8 @@ if aTa=true, and
 otherwise. The function is used to calculate the covariance matrix. With
 zero delta, it can be used as a faster substitute for general matrix
 product A\*B when B=A'
-@param src input single-channel matrix. Note that unlike gemm, the
-function can multiply not only floating-point matrices.
+@param src input single-channel matrix of depth CV_8U, CV_16U, CV_16S, CV_32F
+or CV_64F.
 @param dst output square matrix.
 @param aTa Flag specifying the multiplication ordering. See the
 description below.
@@ -1906,13 +1920,14 @@ description below.
 multiplication. When the matrix is empty ( delta=noArray() ), it is
 assumed to be zero, that is, nothing is subtracted. If it has the same
 size as src, it is simply subtracted. Otherwise, it is "repeated" (see
-repeat ) to cover the full src and then subtracted. Type of the delta
-matrix, when it is not empty, must be the same as the type of created
-output matrix. See the dtype parameter description below.
+repeat ) to cover the full src and then subtracted. When delta is not
+empty, it is converted to the type of the output matrix, and a CV_64F
+delta makes the output CV_64F. See the dtype parameter description below.
 @param scale Optional scale factor for the matrix product.
-@param dtype Optional type of the output matrix. When it is negative,
-the output matrix will have the same type as src . Otherwise, it will be
-type=CV_MAT_DEPTH(dtype) that should be either CV_32F or CV_64F .
+@param dtype Optional depth of the output matrix, either CV_32F or CV_64F.
+When it is negative, the depth of src is used instead. The output is CV_64F
+if this depth or the depth of delta is CV_64F, and CV_32F otherwise, so an
+integer src gives a CV_32F output by default.
 @sa calcCovarMatrix, gemm, repeat, reduce
 */
 CV_EXPORTS_W void mulTransposed( InputArray src, OutputArray dst, bool aTa,
@@ -2215,7 +2230,9 @@ the set of input vectors.
 @param covar output covariance matrix of the type ctype and square size.
 @param mean input or output (depending on the flags) array as the average value of the input vectors.
 @param flags operation flags as a combination of #CovarFlags
-@param ctype type of the matrix; it equals 'CV_64F' by default.
+@param ctype depth of the output covariance matrix, CV_32F or CV_64F (the
+default). When it is negative, the depth of the samples is used instead. A
+non-empty CV_64F mean also makes the output CV_64F.
 @sa PCA, mulTransposed, Mahalanobis
 @todo InputArrayOfArrays
 */
@@ -2228,7 +2245,10 @@ CV_EXPORTS void calcCovarMatrix( const Mat* samples, int nsamples, Mat& covar, M
 @param covar output covariance matrix of the type ctype and square size.
 @param mean input or output (depending on the flags) array as the average value of the input vectors.
 @param flags operation flags as a combination of #CovarFlags
-@param ctype type of the matrix; it equals 'CV_64F' by default.
+@param ctype depth of the output covariance matrix, CV_32F or CV_64F (the
+default). When it is negative, the depth of the samples is used instead. A
+non-empty CV_64F mean also makes the output CV_64F (for a single samples
+matrix, only with #COVAR_USE_AVG).
 */
 CV_EXPORTS_W void calcCovarMatrix( InputArray samples, OutputArray covar,
                                    InputOutputArray mean, int flags, int ctype = CV_64F);
@@ -2549,10 +2569,11 @@ CV_EXPORTS_W void randn(InputOutputArray dst, InputArray mean, InputArray stddev
 /** @brief Shuffles the array elements randomly.
 
 The function cv::randShuffle shuffles the specified 1D array by randomly choosing pairs of elements and
-swapping them. The number of such swap operations will be dst.rows\*dst.cols\*iterFactor .
+swapping them. The number of such swap operations is round(dst.total()\*iterFactor); the default
+iterFactor = 1 performs one swap per element. iterFactor <= 0 performs no swaps and leaves dst unchanged.
 @param dst input/output numerical 1D array.
 @param iterFactor scale factor that determines the number of random swap operations (see the details
-below).
+above). Must be finite; a non-integer product dst.total()\*iterFactor is rounded to the nearest integer.
 @param rng optional random number generator used for shuffling; if it is zero, theRNG () is used
 instead.
 @sa RNG, sort

@@ -96,7 +96,7 @@ double getLambda (std::vector<int> &supports, double cdf_thr, int points_size,
         int sample_size, bool is_independent, int &min_non_random_inliers) {
     std::sort(supports.begin(), supports.end());
     double lambda = supports.size() % 2 ? (supports[supports.size()/2] + supports[supports.size()/2+1])*0.5 : supports[supports.size()/2];
-    const double cdf = lambda + cdf_thr*sqrt(lambda * (1 - lambda / (is_independent ? points_size - sample_size : points_size)));
+    const double cdf = lambda + cdf_thr*std::sqrt(lambda * (1 - lambda / (is_independent ? points_size - sample_size : points_size)));
     int lower_than_cdf = 0; lambda = 0;
     for (const auto &inl : supports)
         if (inl < cdf) {
@@ -106,7 +106,7 @@ double getLambda (std::vector<int> &supports, double cdf_thr, int points_size,
     if (lambda < 1 || lower_than_cdf == 0) lambda = 1;
     // use 0.9999 quantile https://keisan.casio.com/exec/system/14060745333941
     if (! is_independent) // do not calculate it for all inliers
-        min_non_random_inliers = (int)(lambda + 2.32*sqrt(lambda * (1 - lambda / points_size))) + 1;
+        min_non_random_inliers = (int)(lambda + 2.32*std::sqrt(lambda * (1 - lambda / points_size))) + 1;
     return lambda;
 }
 
@@ -205,6 +205,9 @@ UniversalRANSAC::UniversalRANSAC (Ptr<Model> &params_, cv::InputArray points1, c
             }
         }
     }
+
+    CV_CheckGE(points_size, params->getSampleSize(),
+               "The input arrays do not have enough points for the selected estimation method");
 
     if (params->getSampler() == SamplingMethod::SAMPLING_NAPSAC || params->getLO() == LocalOptimMethod::LOCAL_OPTIM_GC) {
         if (params->getNeighborsSearch() == NeighborSearchMethod::NEIGH_GRID) {
@@ -628,7 +631,7 @@ int UniversalRANSAC::getIndependentInliers (const Mat &model_, const std::vector
                     num_pts_validatin_or_constr++;
                     continue;
                 }
-                const auto mag2 = 1 / sqrt(a2 * a2 + b2 * b2), mag1 = 1/sqrt(a1 * a1 + b1 * b1);
+                const auto mag2 = 1 / std::sqrt(a2 * a2 + b2 * b2), mag1 = 1/std::sqrt(a1 * a1 + b1 * b1);
                 a2 *= mag2; b2 *= mag2; c2 *= mag2;
                 a1 *= mag1; b1 *= mag1; c1 *= mag1;
             }
@@ -1122,11 +1125,16 @@ bool UniversalRANSAC::run(Ptr<RansacOutput> &ransac_output) {
  */
 int mergePoints (InputArray pts1_, InputArray pts2_, Mat &pts, bool ispnp) {
     Mat pts1 = pts1_.getMat(), pts2 = pts2_.getMat();
+    if (pts1.empty() || pts2.empty()) {
+        CV_CheckEQ(pts1.empty(), pts2.empty(), "Point matches need to have the same size");
+        pts.release();
+        return 0;
+    }
     auto convertPoints = [] (Mat &points, int pt_dim) {
         points.convertTo(points, CV_32F); // convert points to have float precision
         if (points.channels() > 1)
             points = points.reshape(1, (int)points.total()); // convert point to have 1 channel
-        if (points.rows < points.cols)
+        else if (points.rows < points.cols && points.cols != pt_dim)
             transpose(points, points); // transpose so points will be in rows
         CV_CheckGE(points.cols, pt_dim, "Invalid dimension of point");
         if (points.cols != pt_dim) // in case when image points are 3D convert them to 2D
@@ -1135,6 +1143,8 @@ int mergePoints (InputArray pts1_, InputArray pts2_, Mat &pts, bool ispnp) {
 
     convertPoints(pts1, 2); // pts1 are always image points
     convertPoints(pts2, ispnp ? 3 : 2); // for PnP points are 3D
+
+    CV_CheckEQ(pts1.rows, pts2.rows, "Point matches need to have the same size");
 
     // points are of size [Nx2 Nx2] = Nx4 for H, F, E
     // points are of size [Nx2 Nx3] = Nx5 for PnP
@@ -1206,6 +1216,10 @@ void setParameters (int flag, Ptr<Model> &params, EstimationMethod estimator, do
             params->setLocalOptimization(LocalOptimMethod ::LOCAL_OPTIM_INNER_LO);
             break;
         case USAC_FM_8PTS:
+            if (estimator != EstimationMethod::FUNDAMENTAL &&
+                estimator != EstimationMethod::FUNDAMENTAL8)
+                CV_Error(cv::Error::StsBadFlag,
+                         "USAC_FM_8PTS is valid only for the fundamental matrix!");
             params = Model::create(thr, EstimationMethod::FUNDAMENTAL8,SamplingMethod::SAMPLING_UNIFORM,
                     conf, max_iters,ScoreMethod::SCORE_METHOD_MSAC);
             params->setLocalOptimization(LocalOptimMethod ::LOCAL_OPTIM_INNER_LO);

@@ -51,7 +51,8 @@ static Scalar mean_(const Mat& src, const Mat& mask)
     int j, count = 0;
     int _buf[CV_CN_MAX];
     int* buf = (int*)&s[0];
-    bool partialSumIsInt = depth < CV_32S;
+    // CV_Bool sorts above CV_32S in the enum but accumulates into int.
+    bool partialSumIsInt = depth < CV_32S || depth == CV_Bool;
     bool blockSum = partialSumIsInt || depth == CV_16F || depth == CV_16BF ||
                     depth == CV_8F_E4M3FN || depth == CV_8F_E4M3FNUZ;
     size_t esz = 0, nz0 = 0;
@@ -112,6 +113,13 @@ Scalar mean(InputArray _src, InputArray _mask)
     Mat src = _src.getMat(), mask = _mask.getMat();
     CV_Assert( mask.empty() || mask.type() == CV_8U || mask.type() == CV_8S || mask.type() == CV_Bool);
 
+    if (src.depth() == CV_Bool && mask.empty() && src.channels() == 1)
+    {
+        // The mean of logical data is the fraction of non-zero elements; countNonZero is cheaper.
+        double n = (double)src.total();
+        return Scalar(n > 0 ? countNonZero(src) / n : 0.);
+    }
+
     std::vector<StatChunk> chunks;
     if (src.channels() > 4 || !splitForParallelStat(src, mask, chunks))
         return mean_(src, mask);
@@ -154,6 +162,12 @@ static bool ocl_meanStdDev( InputArray _src, OutputArray _mean, OutputArray _sdv
     Scalar mean(0), stddev(0);
     const int cn = _src.channels();
     if (cn > 4)
+        return false;
+
+    // CV_Bool has no OpenCL type spelling - ocl::typeToStr() has an all-zero row for it and
+    // asserts. ocl_sum() never reaches that call because of its depth >= CV_16F early-out;
+    // this path has no such guard, so refuse CV_Bool explicitly.
+    if (_src.depth() == CV_Bool)
         return false;
 
     {
@@ -342,9 +356,13 @@ static void meanStdDev_(InputArray _src, OutputArray _mean, OutputArray _sdv, In
     double _buf[CV_CN_MAX*4];
     double *s = _buf, *sq = s + cn;
     int *sbuf = (int*)s, *sqbuf = (int*)sq;
-    bool partialSumIsInt = depth < CV_32S;
-    bool blockSum = partialSumIsInt || depth == CV_16F || depth == CV_16BF;
-    bool blockSqSum = depth <= CV_8S;
+    // CV_Bool sorts above CV_32S in the enum but accumulates into int.
+    bool partialSumIsInt = depth < CV_32S || depth == CV_Bool;
+    // The CV_8F depths sum in float like CV_16F/CV_16BF, so they need the same block flush;
+    // without it they would write float bits into the double accumulator.
+    bool blockSum = partialSumIsInt || depth == CV_16F || depth == CV_16BF ||
+                    depth == CV_8F_E4M3FN || depth == CV_8F_E4M3FNUZ;
+    bool blockSqSum = depth <= CV_8S || depth == CV_Bool;
     size_t esz = 0;
 
     for( k = 0; k < cn; k++ )
@@ -442,6 +460,16 @@ static void writeStatResult(OutputArray _dst, int cn, const Scalar& v)
 void meanStdDev(InputArray _src, OutputArray _mean, OutputArray _sdv, InputArray _mask)
 {
     CV_INSTRUMENT_REGION();
+
+    if (_src.depth() == CV_Bool && _mask.empty() && _src.channels() == 1)
+    {
+        // For 0/1 data stddev = sqrt(p*(1-p)) with p = mean; countNonZero is cheaper.
+        double n = (double)_src.total();
+        double p = n > 0 ? countNonZero(_src) / n : 0.;
+        writeStatResult(_mean, 1, Scalar(p));
+        writeStatResult(_sdv, 1, Scalar(std::sqrt(p * (1 - p))));
+        return;
+    }
 
     std::vector<StatChunk> chunks;
     if (!_src.isUMat() && !_src.empty())
